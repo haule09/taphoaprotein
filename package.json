@@ -1,0 +1,14 @@
+{
+  "name": "lalamove-tracker-server",
+  "version": "1.0.0",
+  "description": "Free Lalamove share-link tracker every 5 minutes syncing to Google Apps Script Admin Page",
+  "main": "server.js",
+  "scripts": {
+    "track": "node tracker.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "playwright": "^1.48.0"
+  }
+}
