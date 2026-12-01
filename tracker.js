@@ -1,8 +1,10 @@
 /**
- * Lalamove Share-Link Tracker Core (v2.0)
- * - Lưu trình duyệt Chromium vào ./.pw-browsers để Render.com giữ lại khi chạy runtime.
- * - Pre-check HTTP nhanh (fetch) trước khi mở Chromium -> bắt ngay link 404/410 trong <1 giây, không tốn RAM.
- * - Giới hạn chạy song song CONCURRENCY = 2 để an toàn trên server miễn phí 512MB RAM.
+ * Lalamove Share-Link Tracker Core (v2.1)
+ * - Bắt lỗi 404/410 ở cả 3 tầng:
+ *   (1) Pre-check HTTP (fetch)
+ *   (2) Response API/XHR ngầm bên trong trang SPA (resp.status 404/410 hoặc JSON báo NOT_FOUND/EXPIRED)
+ *   (3) URL redirect (/404, /not-found, /error), <title> và nội dung DOM (tiếng Việt + tiếng Anh)
+ * - Trả về ngay 'Lỗi tracking' để server đẩy ngược Apps Script & báo Telegram tức thì.
  */
 
 const path = require('path');
@@ -48,46 +50,76 @@ function classifyRawStatus(raw) {
   return { final: false, rawStatus: s, detail: 'Đang giao (' + s + ')' };
 }
 
-function classifyDomText(bodyText) {
-  const t = String(bodyText || '').toLowerCase();
-  if (!t || t.length < 20) {
+function classifyDomText(bodyText, title, finalUrl) {
+  const urlLower = String(finalUrl || '').toLowerCase();
+  if (/\/(404|not-found|notfound|error)(\/|\?|$)/i.test(urlLower)) {
+    return { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link chuyển hướng sang trang lỗi (' + finalUrl + ')' };
+  }
+
+  const combined = (String(title || '') + '\n' + String(bodyText || '')).toLowerCase().trim();
+  if (!combined || combined.length < 15) {
     return { transientError: true, detail: 'Trang tracking trống hoặc chưa tải xong nội dung' };
   }
-  if (
-    t.includes('404') ||
-    t.includes('page not found') ||
-    t.includes('order not found') ||
-    t.includes('không tìm thấy đơn') ||
-    t.includes('không tìm thấy trang') ||
-    t.includes('link has expired') ||
-    t.includes('liên kết đã hết hạn')
-  ) {
-    return { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link tracking không tồn tại hoặc đã hết hạn' };
+
+  const notFoundPatterns = [
+    '404',
+    'not found',
+    'page not found',
+    'order not found',
+    'không tìm thấy',
+    'không tồn tại',
+    'không hợp lệ',
+    'đường dẫn không đúng',
+    'link has expired',
+    'link expired',
+    'liên kết đã hết hạn',
+    'liên kết không hợp lệ',
+    'invalid link',
+    'invalid order',
+    'invalid url',
+    'cannot find',
+    "can't find",
+    "couldn't find",
+    'unable to find',
+    "doesn't exist",
+    'does not exist',
+    'something went wrong',
+    'đã xảy ra lỗi',
+    'rất tiếc',
+    'oops!'
+  ];
+  for (const kw of notFoundPatterns) {
+    if (combined.includes(kw)) {
+      return { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link tracking lỗi/404 ("' + kw + '")' };
+    }
   }
+
   if (
-    t.includes('completed') ||
-    t.includes('delivered') ||
-    t.includes('đã hoàn thành') ||
-    t.includes('giao hàng thành công') ||
-    t.includes('đã giao hàng')
+    combined.includes('completed') ||
+    combined.includes('delivered') ||
+    combined.includes('đã hoàn thành') ||
+    combined.includes('giao hàng thành công') ||
+    combined.includes('đã giao hàng')
   ) {
     return { final: true, newOrderStatus: 'Hoàn tất', detail: 'Lalamove hiển thị giao thành công' };
   }
+
   if (
-    t.includes('canceled') ||
-    t.includes('cancelled') ||
-    t.includes('đã hủy') ||
-    t.includes('đơn hàng bị hủy') ||
-    t.includes('expired') ||
-    t.includes('hết hạn tìm tài xế')
+    combined.includes('canceled') ||
+    combined.includes('cancelled') ||
+    combined.includes('đã hủy') ||
+    combined.includes('đơn hàng bị hủy') ||
+    combined.includes('hết hạn tìm tài xế')
   ) {
     return { final: true, newOrderStatus: 'Hủy giao (Lala)', detail: 'Chuyến Lalamove hiển thị đã hủy/hết hạn' };
   }
-  return { final: false, detail: 'Đang giao (chưa hoàn tất)' };
+
+  const snippet = String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+  return { final: false, detail: 'Đang giao (' + (snippet || 'chưa hoàn tất') + ')' };
 }
 
 /**
- * Kiểm tra HTTP nhanh trước khi mở Chromium (bắt 404/410 tức thì, tránh tốn RAM & không phụ thuộc Playwright).
+ * Pre-check HTTP nhanh trước khi mở Chromium -> bắt ngay 404/410 hoặc tên miền sai trong <1 giây.
  */
 async function fastHttpPrecheck(order) {
   const controller = new AbortController();
@@ -105,6 +137,12 @@ async function fastHttpPrecheck(order) {
         outcome: { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link không tồn tại (HTTP ' + resp.status + ')' }
       };
     }
+    if (/\/(404|not-found|notfound)(\/|\?|$)/i.test(String(resp.url || ''))) {
+      return {
+        decided: true,
+        outcome: { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link chuyển hướng 404 (' + resp.url + ')' }
+      };
+    }
     if (resp.status >= 500) {
       return {
         decided: true,
@@ -113,8 +151,7 @@ async function fastHttpPrecheck(order) {
     }
     return { decided: false, httpStatus: resp.status };
   } catch (err) {
-    // Nếu lỗi DNS / tên miền không tồn tại hoặc timeout, vẫn để Playwright thử hoặc báo lỗi rõ ràng
-    const msg = String(err && err.message || err);
+    const msg = String((err && err.message) || err);
     if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED|Invalid URL/i.test(msg)) {
       return {
         decided: true,
@@ -127,23 +164,42 @@ async function fastHttpPrecheck(order) {
   }
 }
 
-async function inspectTrackingLink(browser, order) {
+async function inspectTrackingLink(browser, order, collectDebug) {
   const context = await browser.newContext({
     locale: 'vi-VN',
     userAgent: UA
   });
   const page = await context.newPage();
   let apiDetectedStatus = null;
+  let apiNotFoundDetail = null;
+  const apiLog = [];
 
   page.on('response', async (resp) => {
     try {
+      const rUrl = resp.url();
+      const rStatus = resp.status();
+      const rType = resp.request().resourceType();
       const ct = (resp.headers()['content-type'] || '').toLowerCase();
-      if (!ct.includes('application/json')) return;
-      const json = await resp.json();
-      const rawStr = JSON.stringify(json);
-      const match = rawStr.match(/"status"\s*:\s*"(COMPLETED|DELIVERED|CANCELED|CANCELLED|REJECTED|EXPIRED|ON_GOING|PICKED_UP|ASSIGNING_DRIVER)"/i);
-      if (match && match[1]) {
-        apiDetectedStatus = match[1].toUpperCase();
+      const isApiLike = rType === 'xhr' || rType === 'fetch' || ct.includes('application/json');
+
+      if (!isApiLike) return;
+      if (collectDebug) apiLog.push({ status: rStatus, url: rUrl.slice(0, 140) });
+
+      // Bắt ngay API ngầm trả 404 / 410 (SPA Lalamove trả HTML 200 nhưng API đơn hàng trả 404)
+      if ((rStatus === 404 || rStatus === 410) && !/favicon|analytics|gtag|sentry|pixel|track/i.test(rUrl)) {
+        apiNotFoundDetail = 'API tracking trả HTTP ' + rStatus;
+      }
+
+      if (ct.includes('application/json')) {
+        const json = await resp.json();
+        const rawStr = JSON.stringify(json);
+        const match = rawStr.match(/"status"\s*:\s*"(COMPLETED|DELIVERED|CANCELED|CANCELLED|REJECTED|EXPIRED|ON_GOING|PICKED_UP|ASSIGNING_DRIVER)"/i);
+        if (match && match[1]) {
+          apiDetectedStatus = match[1].toUpperCase();
+        }
+        if (!apiDetectedStatus && /(ORDER_NOT_FOUND|SHARE_LINK_EXPIRED|ERR_NOT_FOUND|INVALID_SHARE|NOT_FOUND|"code"\s*:\s*404)/i.test(rawStr)) {
+          apiNotFoundDetail = 'API tracking báo không tìm thấy đơn (404/NOT_FOUND)';
+        }
       }
     } catch (_) {}
   });
@@ -169,12 +225,31 @@ async function inspectTrackingLink(browser, order) {
     } catch (_) {}
     await page.waitForTimeout(2000);
 
+    const finalUrl = page.url();
+    const title = await page.title().catch(() => '');
+    const bodyText = await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
+
+    let outcome;
     if (apiDetectedStatus) {
-      return classifyRawStatus(apiDetectedStatus);
+      outcome = classifyRawStatus(apiDetectedStatus);
+    } else if (apiNotFoundDetail) {
+      outcome = { final: true, newOrderStatus: 'Lỗi tracking', detail: apiNotFoundDetail };
+    } else {
+      outcome = classifyDomText(bodyText, title, finalUrl);
     }
 
-    const bodyText = await page.evaluate(() => document.body ? document.body.innerText : '');
-    return classifyDomText(bodyText);
+    if (collectDebug) {
+      outcome.debug = {
+        httpStatus: response.status(),
+        finalUrl,
+        title,
+        apiDetectedStatus,
+        apiNotFoundDetail,
+        apiLog: apiLog.slice(0, 15),
+        bodyPreview: String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 500)
+      };
+    }
+    return outcome;
   } catch (err) {
     return {
       transientError: true,
@@ -185,24 +260,21 @@ async function inspectTrackingLink(browser, order) {
   }
 }
 
-/**
- * Kiểm tra song song một lô các đơn đã đến hạn:
- * 1. Pre-check HTTP nhanh cho mọi đơn -> chốt ngay 404/410 mà không cần khởi động Chromium.
- * 2. Chỉ mở Chromium (tối đa CONCURRENCY tab) cho các đơn cần render trang SPA.
- */
-async function checkOrderBatch(orders) {
+async function checkOrderBatch(orders, collectDebug) {
   if (!orders || orders.length === 0) return [];
 
   const results = [];
   const needBrowser = [];
 
   for (const order of orders) {
-    const pre = await fastHttpPrecheck(order);
-    if (pre.decided) {
-      results.push({ order, outcome: pre.outcome });
-    } else {
-      needBrowser.push(order);
+    if (!collectDebug) {
+      const pre = await fastHttpPrecheck(order);
+      if (pre.decided) {
+        results.push({ order, outcome: pre.outcome });
+        continue;
+      }
     }
+    needBrowser.push(order);
   }
 
   if (needBrowser.length === 0) {
@@ -228,7 +300,7 @@ async function checkOrderBatch(orders) {
   async function worker() {
     while (idx < needBrowser.length) {
       const current = needBrowser[idx++];
-      const outcome = await inspectTrackingLink(browser, current);
+      const outcome = await inspectTrackingLink(browser, current, Boolean(collectDebug));
       results.push({ order: current, outcome });
     }
   }
