@@ -1,9 +1,14 @@
 /**
- * Lalamove Share-Link Tracker Core
- * - Hỗ trợ kiểm tra theo từng đơn với chu kỳ 5 phút riêng biệt (không dồn ứ khi đặt đơn cách nhau 1 phút).
+ * Lalamove Share-Link Tracker Core (v2.0)
+ * - Lưu trình duyệt Chromium vào ./.pw-browsers để Render.com giữ lại khi chạy runtime.
+ * - Pre-check HTTP nhanh (fetch) trước khi mở Chromium -> bắt ngay link 404/410 trong <1 giây, không tốn RAM.
  * - Giới hạn chạy song song CONCURRENCY = 2 để an toàn trên server miễn phí 512MB RAM.
- * - Có bộ đếm lỗi tạm thời (2 lần liên tiếp không mở được mới chốt 'Lỗi tracking' để tránh báo giả).
  */
+
+const path = require('path');
+if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
+  process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(__dirname, '.pw-browsers');
+}
 
 const { chromium } = require('playwright');
 
@@ -12,6 +17,7 @@ const TRACKER_SECRET = process.env.TRACKER_SECRET || '';
 const PAGE_TIMEOUT_MS = Number(process.env.PAGE_TIMEOUT_MS || 25000);
 const CONCURRENCY = Number(process.env.CONCURRENCY || 2);
 const INTERVAL_MS = Number(process.env.TRACK_INTERVAL_MS || 5 * 60 * 1000); // 5 phút
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 async function postToGas(bodyObj) {
   if (!GAS_WEBAPP_URL || !TRACKER_SECRET) {
@@ -39,7 +45,7 @@ function classifyRawStatus(raw) {
   if (s === 'CANCELED' || s === 'CANCELLED' || s === 'REJECTED' || s === 'EXPIRED') {
     return { final: true, newOrderStatus: 'Hủy giao (Lala)', detail: 'Chuyến Lalamove bị hủy/hết hạn (' + s + ')' };
   }
-  return { final: false, rawStatus: s };
+  return { final: false, rawStatus: s, detail: 'Đang giao (' + s + ')' };
 }
 
 function classifyDomText(bodyText) {
@@ -49,8 +55,10 @@ function classifyDomText(bodyText) {
   }
   if (
     t.includes('404') ||
+    t.includes('page not found') ||
     t.includes('order not found') ||
     t.includes('không tìm thấy đơn') ||
+    t.includes('không tìm thấy trang') ||
     t.includes('link has expired') ||
     t.includes('liên kết đã hết hạn')
   ) {
@@ -75,13 +83,54 @@ function classifyDomText(bodyText) {
   ) {
     return { final: true, newOrderStatus: 'Hủy giao (Lala)', detail: 'Chuyến Lalamove hiển thị đã hủy/hết hạn' };
   }
-  return { final: false };
+  return { final: false, detail: 'Đang giao (chưa hoàn tất)' };
+}
+
+/**
+ * Kiểm tra HTTP nhanh trước khi mở Chromium (bắt 404/410 tức thì, tránh tốn RAM & không phụ thuộc Playwright).
+ */
+async function fastHttpPrecheck(order) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch(order.trackingLink, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'User-Agent': UA, 'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8' }
+    });
+    if (resp.status === 404 || resp.status === 410) {
+      return {
+        decided: true,
+        outcome: { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link không tồn tại (HTTP ' + resp.status + ')' }
+      };
+    }
+    if (resp.status >= 500) {
+      return {
+        decided: true,
+        outcome: { transientError: true, detail: 'Máy chủ đích lỗi tạm thời (HTTP ' + resp.status + ')' }
+      };
+    }
+    return { decided: false, httpStatus: resp.status };
+  } catch (err) {
+    // Nếu lỗi DNS / tên miền không tồn tại hoặc timeout, vẫn để Playwright thử hoặc báo lỗi rõ ràng
+    const msg = String(err && err.message || err);
+    if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED|Invalid URL/i.test(msg)) {
+      return {
+        decided: true,
+        outcome: { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link không hợp lệ hoặc tên miền không tồn tại' }
+      };
+    }
+    return { decided: false };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function inspectTrackingLink(browser, order) {
   const context = await browser.newContext({
     locale: 'vi-VN',
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+    userAgent: UA
   });
   const page = await context.newPage();
   let apiDetectedStatus = null;
@@ -101,7 +150,7 @@ async function inspectTrackingLink(browser, order) {
 
   try {
     const response = await page.goto(order.trackingLink, {
-      waitUntil: 'networkidle',
+      waitUntil: 'domcontentloaded',
       timeout: PAGE_TIMEOUT_MS
     });
 
@@ -115,7 +164,10 @@ async function inspectTrackingLink(browser, order) {
       return { transientError: true, detail: 'HTTP ' + response.status() + ' tạm thời khi mở link' };
     }
 
-    await page.waitForTimeout(2500);
+    try {
+      await page.waitForLoadState('networkidle', { timeout: 8000 });
+    } catch (_) {}
+    await page.waitForTimeout(2000);
 
     if (apiDetectedStatus) {
       return classifyRawStatus(apiDetectedStatus);
@@ -134,21 +186,48 @@ async function inspectTrackingLink(browser, order) {
 }
 
 /**
- * Kiểm tra song song một lô các đơn đã đến hạn (tối đa CONCURRENCY tab Chromium cùng lúc).
+ * Kiểm tra song song một lô các đơn đã đến hạn:
+ * 1. Pre-check HTTP nhanh cho mọi đơn -> chốt ngay 404/410 mà không cần khởi động Chromium.
+ * 2. Chỉ mở Chromium (tối đa CONCURRENCY tab) cho các đơn cần render trang SPA.
  */
 async function checkOrderBatch(orders) {
   if (!orders || orders.length === 0) return [];
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-  });
 
   const results = [];
-  let idx = 0;
+  const needBrowser = [];
 
+  for (const order of orders) {
+    const pre = await fastHttpPrecheck(order);
+    if (pre.decided) {
+      results.push({ order, outcome: pre.outcome });
+    } else {
+      needBrowser.push(order);
+    }
+  }
+
+  if (needBrowser.length === 0) {
+    return results;
+  }
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+  } catch (launchErr) {
+    const errMsg = 'Không khởi động được Chromium (kiểm tra Build Command: npm run build): ' + String(launchErr.message || launchErr).slice(0, 140);
+    console.error('[CHROMIUM LAUNCH ERROR]', errMsg);
+    needBrowser.forEach((order) => {
+      results.push({ order, outcome: { transientError: true, detail: errMsg } });
+    });
+    return results;
+  }
+
+  let idx = 0;
   async function worker() {
-    while (idx < orders.length) {
-      const current = orders[idx++];
+    while (idx < needBrowser.length) {
+      const current = needBrowser[idx++];
       const outcome = await inspectTrackingLink(browser, current);
       results.push({ order: current, outcome });
     }
@@ -156,7 +235,7 @@ async function checkOrderBatch(orders) {
 
   try {
     const workers = [];
-    const n = Math.min(CONCURRENCY, orders.length);
+    const n = Math.min(CONCURRENCY, needBrowser.length);
     for (let i = 0; i < n; i++) workers.push(worker());
     await Promise.all(workers);
   } finally {
@@ -166,15 +245,12 @@ async function checkOrderBatch(orders) {
   return results;
 }
 
-/**
- * Chế độ chạy một lần (dùng cho GitHub Actions): chỉ check những đơn đã qua >= 4.5 phút kể từ mốc Lan_Check_Cuoi.
- */
 async function runStandaloneCycle() {
   const pendingRes = await postToGas({ action: 'TRACKER_GET_PENDING' });
   if (!pendingRes.ok) throw new Error(pendingRes.error || 'Không lấy được danh sách đơn');
 
   const now = Date.now();
-  const minGapMs = INTERVAL_MS - 30000; // 4.5 phút để khớp cron 5 phút
+  const minGapMs = INTERVAL_MS - 30000;
   const dueOrders = (pendingRes.orders || []).filter((o) => !o.lastCheckedAt || (now - o.lastCheckedAt) >= minGapMs);
 
   console.log('Tổng đơn Đang giao:', (pendingRes.orders || []).length, '| Đến hạn check:', dueOrders.length);
