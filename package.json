@@ -1,11 +1,12 @@
 {
   "name": "lalamove-tracker-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Free Lalamove share-link tracker every 5 minutes syncing to Google Apps Script Admin Page",
   "main": "server.js",
   "scripts": {
-    "track": "node tracker.js",
-    "start": "node server.js"
+    "build": "npm install && PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers npx playwright install chromium",
+    "track": "PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node tracker.js",
+    "start": "PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node server.js"
   },
   "dependencies": {
     "express": "^4.19.2",
