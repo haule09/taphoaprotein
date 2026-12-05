@@ -1,5 +1,5 @@
 /**
- * Server Tracking Lalamove theo chu kỳ 5 PHÚT RIÊNG CHO TỪNG ĐƠN (v2.1)
+ * Server Tracking Lalamove theo chu kỳ 3 PHÚT RIÊNG CHO TỪNG ĐƠN (v2.1)
  * - Khi vừa POST /enqueue: kiểm tra nhanh ngay sau 2 giây để nếu link 404/lỗi thì báo ngược Apps Script LIỀN!
  *   Nếu link hợp lệ & đang giao -> tiếp tục hẹn đúng chu kỳ 5 phút như bình thường.
  * - Tự chạy vòng lặp nội bộ mỗi 60 giây + hỗ trợ GET /tick?secret=... cho cron-job.org.
@@ -163,7 +163,7 @@ async function runTick(triggerSource, forceCheckAll) {
 app.get('/', (req, res) => {
   res.json({
     ok: true,
-    service: 'lalamove-per-order-tracker-v2.1',
+    service: 'lalamove-per-order-tracker-v2.2',
     queuedOrders: orderQueue.size,
     running: isTickRunning,
     lastTickAt,
@@ -224,7 +224,7 @@ app.post('/enqueue', (req, res) => {
     return res.status(400).json({ ok: false, error: 'Thiếu maDon hoặc trackingLink hợp lệ' });
   }
 
-  // Đặt nextCheckAt = now để kiểm tra ngay link hợp lệ/404 trong vài giây; nếu đang giao sẽ tự hẹn tiếp +5 phút
+  // Đặt nextCheckAt = now để kiểm tra ngay link hợp lệ/404 trong vài giây; nếu đang giao sẽ tự hẹn tiếp +3 phút
   orderQueue.set(maDon, {
     maDon,
     trackingLink,
@@ -266,7 +266,7 @@ app.get('/tick', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log('Lalamove Per-Order Tracker Server v2.1 running on port ' + PORT);
+  console.log('Lalamove Per-Order Tracker Server v2.2 running on port ' + PORT);
   syncPendingFromGas(true)
     .then(() => setTimeout(() => runTick('startup', false), 3000))
     .catch((e) => {
