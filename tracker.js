@@ -1,10 +1,11 @@
 /**
- * Lalamove Share-Link Tracker Core (v2.1)
- * - Bắt lỗi 404/410 ở cả 3 tầng:
- *   (1) Pre-check HTTP (fetch)
- *   (2) Response API/XHR ngầm bên trong trang SPA (resp.status 404/410 hoặc JSON báo NOT_FOUND/EXPIRED)
- *   (3) URL redirect (/404, /not-found, /error), <title> và nội dung DOM (tiếng Việt + tiếng Anh)
- * - Trả về ngay 'Lỗi tracking' để server đẩy ngược Apps Script & báo Telegram tức thì.
+ * Lalamove Share-Link Tracker Core (v2.2)
+ * - Chu kỳ kiểm tra mỗi 3 phút cho từng đơn.
+ * - Bắt lỗi link tracking ở cả 4 tầng:
+ *   (1) Pre-check HTTP (404/410, redirect lỗi, tên miền sai)
+ *   (2) API/XHR ngầm bên trong trang SPA (HTTP 400/401/403/404/410 hoặc JSON báo lỗi)
+ *   (3) Trang vỏ trống của share.lalamove.com (chỉ hiện "LALAMOVE / Tiếng Việt / Trạng thái" mà không có dữ liệu đơn)
+ *   (4) Từ khóa lỗi / Hoàn tất / Hủy giao trong DOM (tiếng Việt + tiếng Anh)
  */
 
 const path = require('path');
@@ -18,7 +19,7 @@ const GAS_WEBAPP_URL = process.env.GAS_WEBAPP_URL || '';
 const TRACKER_SECRET = process.env.TRACKER_SECRET || '';
 const PAGE_TIMEOUT_MS = Number(process.env.PAGE_TIMEOUT_MS || 25000);
 const CONCURRENCY = Number(process.env.CONCURRENCY || 2);
-const INTERVAL_MS = Number(process.env.TRACK_INTERVAL_MS || 5 * 60 * 1000); // 5 phút
+const INTERVAL_MS = Number(process.env.TRACK_INTERVAL_MS || 3 * 60 * 1000); // 3 phút
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 async function postToGas(bodyObj) {
@@ -56,9 +57,22 @@ function classifyDomText(bodyText, title, finalUrl) {
     return { final: true, newOrderStatus: 'Lỗi tracking', detail: 'Link chuyển hướng sang trang lỗi (' + finalUrl + ')' };
   }
 
-  const combined = (String(title || '') + '\n' + String(bodyText || '')).toLowerCase().trim();
-  if (!combined || combined.length < 15) {
-    return { transientError: true, detail: 'Trang tracking trống hoặc chưa tải xong nội dung' };
+  const rawBody = String(bodyText || '').replace(/\s+/g, ' ').trim();
+  const combined = (String(title || '') + ' ' + rawBody).toLowerCase().trim();
+
+  // Kiểm tra trang vỏ trống của share.lalamove.com (chỉ có header "Tiếng Việt" + nhãn "Trạng thái", không có nội dung đơn)
+  const strippedShell = rawBody
+    .toLowerCase()
+    .replace(/lalamove|tiếng việt|english|trạng thái|status|language|ngôn ngữ|中文|ภาษาไทย/g, '')
+    .replace(/[\s\-•|:.,/()]+/g, '')
+    .trim();
+
+  if (!rawBody || strippedShell.length < 10) {
+    return {
+      final: true,
+      newOrderStatus: 'Lỗi tracking',
+      detail: 'Link Lalamove không có dữ liệu đơn ("' + (rawBody || 'Trang trống').slice(0, 60) + '")'
+    };
   }
 
   const notFoundPatterns = [
@@ -114,8 +128,7 @@ function classifyDomText(bodyText, title, finalUrl) {
     return { final: true, newOrderStatus: 'Hủy giao (Lala)', detail: 'Chuyến Lalamove hiển thị đã hủy/hết hạn' };
   }
 
-  const snippet = String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 90);
-  return { final: false, detail: 'Đang giao (' + (snippet || 'chưa hoàn tất') + ')' };
+  return { final: false, detail: 'Đang giao (' + rawBody.slice(0, 90) + ')' };
 }
 
 /**
@@ -185,9 +198,10 @@ async function inspectTrackingLink(browser, order, collectDebug) {
       if (!isApiLike) return;
       if (collectDebug) apiLog.push({ status: rStatus, url: rUrl.slice(0, 140) });
 
-      // Bắt ngay API ngầm trả 404 / 410 (SPA Lalamove trả HTML 200 nhưng API đơn hàng trả 404)
-      if ((rStatus === 404 || rStatus === 410) && !/favicon|analytics|gtag|sentry|pixel|track/i.test(rUrl)) {
-        apiNotFoundDetail = 'API tracking trả HTTP ' + rStatus;
+      // Bắt API ngầm của Lalamove trả mã lỗi 400/401/403/404/410
+      const isNoise = /favicon|analytics|gtag|google|facebook|sentry|datadog|pixel|segment|hotjar|clarity/i.test(rUrl);
+      if (!isNoise && [400, 401, 403, 404, 410].includes(rStatus)) {
+        apiNotFoundDetail = 'API Lalamove trả lỗi HTTP ' + rStatus;
       }
 
       if (ct.includes('application/json')) {
@@ -197,8 +211,8 @@ async function inspectTrackingLink(browser, order, collectDebug) {
         if (match && match[1]) {
           apiDetectedStatus = match[1].toUpperCase();
         }
-        if (!apiDetectedStatus && /(ORDER_NOT_FOUND|SHARE_LINK_EXPIRED|ERR_NOT_FOUND|INVALID_SHARE|NOT_FOUND|"code"\s*:\s*404)/i.test(rawStr)) {
-          apiNotFoundDetail = 'API tracking báo không tìm thấy đơn (404/NOT_FOUND)';
+        if (!apiDetectedStatus && !isNoise && /(ORDER_NOT_FOUND|SHARE_LINK_EXPIRED|ERR_NOT_FOUND|INVALID_SHARE|INVALID_TOKEN|NOT_FOUND|"code"\s*:\s*404)/i.test(rawStr)) {
+          apiNotFoundDetail = 'API Lalamove báo không tìm thấy đơn (404/NOT_FOUND)';
         }
       }
     } catch (_) {}
@@ -223,7 +237,7 @@ async function inspectTrackingLink(browser, order, collectDebug) {
     try {
       await page.waitForLoadState('networkidle', { timeout: 8000 });
     } catch (_) {}
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(2500);
 
     const finalUrl = page.url();
     const title = await page.title().catch(() => '');
@@ -322,7 +336,7 @@ async function runStandaloneCycle() {
   if (!pendingRes.ok) throw new Error(pendingRes.error || 'Không lấy được danh sách đơn');
 
   const now = Date.now();
-  const minGapMs = INTERVAL_MS - 30000;
+  const minGapMs = INTERVAL_MS - 15000;
   const dueOrders = (pendingRes.orders || []).filter((o) => !o.lastCheckedAt || (now - o.lastCheckedAt) >= minGapMs);
 
   console.log('Tổng đơn Đang giao:', (pendingRes.orders || []).length, '| Đến hạn check:', dueOrders.length);
@@ -361,4 +375,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { postToGas, checkOrderBatch, INTERVAL_MS };
+module.exports = { postToGas, checkOrderBatch, classifyDomText, INTERVAL_MS };
